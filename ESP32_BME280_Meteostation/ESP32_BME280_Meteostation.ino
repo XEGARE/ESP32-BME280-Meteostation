@@ -25,7 +25,7 @@
 
 // Saved configuration
 #define EEPROM_SIZE 512
-#define CONFIG_MAGIC 0x424D4501
+#define CONFIG_MAGIC 0x424D4502
 
 // HTTP and captive DNS ports
 #define WEB_PORT 80
@@ -52,6 +52,7 @@ struct Config
   char wifi_password[65];
   float sea_level_pressure;
   char language[3];
+  bool status_led_enabled;
   bool configured;
 };
 static_assert(sizeof(Config) <= EEPROM_SIZE, "Configuration exceeds EEPROM size");
@@ -518,7 +519,7 @@ const char html_index[] PROGMEM = R"rawliteral(
         </div>
     </main>
     <script>
-        
+
         const translations = {
         "en": {
                 "language": "Language",
@@ -798,13 +799,59 @@ const char html_config[] PROGMEM = R"rawliteral(
             font-size: 15px;
         }
 
-        input:focus {
+        input:not([type="checkbox"]):focus {
             border-color: var(--accent);
             box-shadow: 0 0 0 3px rgba(0, 212, 255, 0.12);
         }
 
         .password {
             position: relative;
+        }
+
+        .led-setting {
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+            gap: 16px;
+            color: #c7d0df;
+            font-size: 13px;
+            font-weight: 600;
+        }
+
+        .led-setting input {
+            appearance: none;
+            flex-shrink: 0;
+            width: 48px;
+            height: 28px;
+            padding: 3px;
+            border-radius: 14px;
+            cursor: pointer;
+            -webkit-tap-highlight-color: transparent;
+        }
+
+        .led-setting input:focus-visible {
+            outline: 2px solid var(--accent);
+            outline-offset: 3px;
+        }
+
+        .led-setting input::before {
+            content: "";
+            display: block;
+            width: 20px;
+            height: 20px;
+            border-radius: 50%;
+            background: var(--muted);
+            transition: transform 0.2s;
+        }
+
+        .led-setting input:checked {
+            background: var(--accent);
+            border-color: var(--accent);
+        }
+
+        .led-setting input:checked::before {
+            transform: translateX(20px);
+            background: #001018;
         }
 
         .password input {
@@ -939,6 +986,13 @@ const char html_config[] PROGMEM = R"rawliteral(
                     <input type="number" id="sea_level_pressure" name="sea_level_pressure"
                         min="800" max="1200" step="0.01" inputmode="decimal" required />
                 </div>
+                <div class="field">
+                    <div class="led-setting">
+                        <span id="statusLedLabel" data-i18n="statusLed">Status LED</span>
+                        <input type="checkbox" id="status_led_enabled" name="status_led_enabled"
+                            value="1" role="switch" aria-labelledby="statusLedLabel" checked />
+                    </div>
+                </div>
                 <button id="saveButton" class="save" type="submit" data-i18n="save">Save and restart</button>
             </fieldset>
         </form>
@@ -958,7 +1012,7 @@ const char html_config[] PROGMEM = R"rawliteral(
         </div>
     </main>
     <script>
-        
+
         const translations = {
         "en": {
                 "language": "Language",
@@ -988,7 +1042,8 @@ const char html_config[] PROGMEM = R"rawliteral(
                 "reconnect": "If connection is lost, reconnect to your Wi-Fi and open the device IP shown by your router or Serial Monitor.",
                 "saveError": "Failed to save settings",
                 "languageError": "Failed to save language",
-                "loadError": "Failed to load settings"
+                "loadError": "Failed to load settings",
+                "statusLed": "Status LED"
         },
         "ru": {
                 "language": "Язык",
@@ -1018,7 +1073,8 @@ const char html_config[] PROGMEM = R"rawliteral(
                 "reconnect": "Если связь пропала, подключитесь к своей сети Wi-Fi и откройте IP устройства из роутера или монитора порта.",
                 "saveError": "Не удалось сохранить настройки",
                 "languageError": "Не удалось сохранить язык",
-                "loadError": "Не удалось загрузить настройки"
+                "loadError": "Не удалось загрузить настройки",
+                "statusLed": "Индикация светодиодом"
         }
 }
         let language = 'en'
@@ -1080,6 +1136,7 @@ const char html_config[] PROGMEM = R"rawliteral(
             document.getElementById('ssid').value = data.ssid || ''
             document.getElementById('password').value = data.password || ''
             document.getElementById('sea_level_pressure').value = data.sea_level_pressure
+            document.getElementById('status_led_enabled').checked = data.status_led_enabled
             document.getElementById('backToReadings').hidden = data.ApMode
             document.getElementById('settingsFields').disabled = false
         }).catch(() => {
@@ -1093,6 +1150,7 @@ const char html_config[] PROGMEM = R"rawliteral(
             const button = document.getElementById('saveButton')
             const body = new URLSearchParams(new FormData(event.target))
             body.set('language', language)
+            body.set('status_led_enabled', document.getElementById('status_led_enabled').checked ? '1' : '0')
             fields.disabled = true
             document.querySelectorAll('[data-language]').forEach(item => { item.disabled = true })
             SetText(button, 'saving')
@@ -1147,6 +1205,7 @@ void ResetConfig()
   config.magic = CONFIG_MAGIC;
   config.sea_level_pressure = DEFAULT_SEA_LEVEL_PRESSURE_HPA;
   strlcpy(config.language, "en", sizeof(config.language));
+  config.status_led_enabled = true;
 }
 
 void LoadConfig()
@@ -1328,6 +1387,11 @@ void HandleWiFi()
 
 void HandleStatusLED()
 {
+  if(!config.status_led_enabled)
+  {
+    digitalWrite(STATUS_LED_PIN, STATUS_LED_OFF);
+    return;
+  }
   static unsigned long cycleStarted = 0;
   static int previousMode = -1;
   const unsigned long now = millis();
@@ -1423,12 +1487,15 @@ void HandleSaveConfig()
   const String ssid = WebServerInstance.arg("ssid");
   const String password = WebServerInstance.arg("password");
   const String language = WebServerInstance.hasArg("language") ? WebServerInstance.arg("language") : String(config.language);
+  const String statusLed = WebServerInstance.hasArg("status_led_enabled") ?
+    WebServerInstance.arg("status_led_enabled") : String(config.status_led_enabled ? "1" : "0");
   float pressure;
   if(ssid.length() == 0 || ssid.length() > 32 || ssid.length() != strlen(ssid.c_str()))
     return SendError(400, "SSID must contain 1-32 bytes");
   if(!ValidPassword(password) || password.length() != strlen(password.c_str()))
     return SendError(400, "Invalid Wi-Fi password");
   if(!IsValidLanguage(language)) return SendError(400, "Language must be en or ru");
+  if(statusLed != "0" && statusLed != "1") return SendError(400, "Status LED must be 0 or 1");
   if(!ParsePressure(WebServerInstance.arg("sea_level_pressure"), pressure))
     return SendError(400, "Sea-level pressure must be 800-1200 hPa");
   const Config previous = config;
@@ -1436,6 +1503,7 @@ void HandleSaveConfig()
   strlcpy(config.wifi_password, password.c_str(), sizeof(config.wifi_password));
   strlcpy(config.language, language.c_str(), sizeof(config.language));
   config.sea_level_pressure = pressure;
+  config.status_led_enabled = statusLed == "1";
   config.configured = true;
   if(!SaveConfig())
   {
@@ -1460,6 +1528,7 @@ void SetupWebServer()
     json += ",\"password\":" + JsonString(config.wifi_password);
     json += ",\"sea_level_pressure\":" + String(config.sea_level_pressure, 2);
     json += ",\"language\":" + JsonString(config.language);
+    json += ",\"status_led_enabled\":" + String(config.status_led_enabled ? "true" : "false");
     json += ",\"ApMode\":" + String(ApMode ? "true" : "false") + "}";
     SendJson(200, json);
   });
