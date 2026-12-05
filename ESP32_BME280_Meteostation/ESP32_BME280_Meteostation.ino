@@ -5,6 +5,9 @@
 #include <Wire.h>
 #include <Adafruit_Sensor.h>
 #include <Adafruit_BME280.h>
+#include <freertos/FreeRTOS.h>
+#include <freertos/queue.h>
+#include <freertos/task.h>
 #include <math.h>
 #include <stdlib.h>
 #include <ctype.h>
@@ -35,6 +38,7 @@
 #define WIFI_CONNECT_TIMEOUT_MS 180000UL
 #define WIFI_AP_FALLBACK_MS 30000UL
 #define WIFI_RECONNECT_INTERVAL_MS 5000UL
+#define WIFI_DHCP_TIMEOUT_MS 30000UL
 
 // Sensor reading and recovery intervals
 #define SENSOR_READ_INTERVAL_MS 2000UL
@@ -57,18 +61,24 @@ struct Config
 };
 static_assert(sizeof(Config) <= EEPROM_SIZE, "Configuration exceeds EEPROM size");
 
+struct SensorReadings
+{
+  float temperature = NAN;
+  float humidity = NAN;
+  float pressure = NAN;
+  bool valid = false;
+};
+
 WebServer WebServerInstance(WEB_PORT);
 DNSServer DnsServerInstance;
 Adafruit_BME280 bme;
 Config config;
 bool EepromReady = false;
 bool ApMode = false;
+QueueHandle_t SensorQueue = nullptr;
+SensorReadings LatestSensorReadings;
 bool SensorInitialized = false;
-bool SensorStatus = false;
 uint8_t SensorAddress = 0;
-float Temperature = NAN;
-float Humidity = NAN;
-float PressureHpa = NAN;
 unsigned long LastSensorRead = 0;
 unsigned long LastSensorRetry = 0;
 bool RestartPending = false;
@@ -1276,9 +1286,9 @@ bool SensorResponds(uint8_t address)
 
 void InvalidateSensor()
 {
-  SensorStatus = false;
+  const SensorReadings readings;
+  xQueueOverwrite(SensorQueue, &readings);
   SensorInitialized = false;
-  Temperature = Humidity = PressureHpa = NAN;
   LastSensorRetry = millis();
 }
 
@@ -1300,10 +1310,8 @@ void ReadSensor()
     InvalidateSensor();
     return;
   }
-  Temperature = temperature;
-  Humidity = humidity;
-  PressureHpa = pressure;
-  SensorStatus = true;
+  const SensorReadings readings{temperature, humidity, pressure, true};
+  xQueueOverwrite(SensorQueue, &readings);
 }
 
 void InitializeSensor()
@@ -1316,7 +1324,7 @@ void InitializeSensor()
     {
       SensorAddress = address;
       SensorInitialized = true;
-      // Allow first conversion to finish before reading; no wait in setup.
+      // Allow the first conversion to finish before reading.
       LastSensorRead = millis();
       Serial.printf("BME280 detected at 0x%02X\n", address);
       return;
@@ -1336,6 +1344,18 @@ void HandleSensor()
   else if(now - LastSensorRead >= SENSOR_READ_INTERVAL_MS) ReadSensor();
 }
 
+void SensorTask(void *)
+{
+  Wire.begin(BME_SDA_PIN, BME_SCL_PIN);
+  Wire.setTimeOut(50);
+  InitializeSensor();
+  while(true)
+  {
+    HandleSensor();
+    vTaskDelay(pdMS_TO_TICKS(10));
+  }
+}
+
 void StartAPMode()
 {
   if(ApMode) return;
@@ -1347,18 +1367,17 @@ void StartAPMode()
   }
   DnsServerInstance.start(DNS_PORT, "*", WiFi.softAPIP());
   ApMode = true;
+  WebServerInstance.begin();
   Serial.printf("Setup AP: %s | http://%s\n", AP_SSID, WiFi.softAPIP().toString().c_str());
 }
 
 void HandleWiFi()
 {
   const unsigned long now = millis();
-  if(WiFi.status() == WL_CONNECTED)
+  const wl_status_t status = WiFi.status();
+  if(status == WL_CONNECTED)
   {
-    if(!WiFiWasConnected)
-      Serial.printf("Wi-Fi connected | http://%s:%d\n", WiFi.localIP().toString().c_str(), WEB_PORT);
-    WiFiWasConnected = true;
-    WiFiEverConnected = true;
+    if(WiFiWasConnected) return;
     if(ApMode)
     {
       DnsServerInstance.stop();
@@ -1366,10 +1385,15 @@ void HandleWiFi()
       WiFi.mode(WIFI_STA);
       ApMode = false;
     }
+    WebServerInstance.begin();
+    WiFiWasConnected = true;
+    WiFiEverConnected = true;
+    Serial.printf("Wi-Fi connected | http://%s:%d\n", WiFi.localIP().toString().c_str(), WEB_PORT);
     return;
   }
   if(WiFiWasConnected)
   {
+    WebServerInstance.stop();
     WiFiWasConnected = false;
     WiFiDisconnectedAt = now;
     LastReconnectAttempt = now;
@@ -1378,7 +1402,9 @@ void HandleWiFi()
   // First boot gets the controller's 3-minute window; later outages get 30 sec.
   const unsigned long timeout = WiFiEverConnected ? WIFI_AP_FALLBACK_MS : WIFI_CONNECT_TIMEOUT_MS;
   if(!ApMode && (!config.configured || now - WiFiDisconnectedAt >= timeout)) StartAPMode();
-  if(config.configured && now - LastReconnectAttempt >= WIFI_RECONNECT_INTERVAL_MS)
+  // The station may already be associated while it waits for DHCP.
+  const unsigned long reconnectInterval = status == WL_IDLE_STATUS ? WIFI_DHCP_TIMEOUT_MS : WIFI_RECONNECT_INTERVAL_MS;
+  if(config.configured && now - LastReconnectAttempt >= reconnectInterval && WiFi.status() == status)
   {
     WiFi.reconnect();
     LastReconnectAttempt = now;
@@ -1396,7 +1422,7 @@ void HandleStatusLED()
   static int previousMode = -1;
   const unsigned long now = millis();
   // Connecting: quick blink. AP: steady. Connected: sensor determines pattern.
-  const int mode = WiFi.status() == WL_CONNECTED ? (SensorStatus ? 1 : 2) : (ApMode ? 0 : 3);
+  const int mode = WiFi.status() == WL_CONNECTED ? (LatestSensorReadings.valid ? 1 : 2) : (ApMode ? 0 : 3);
   if(mode != previousMode)
   {
     cycleStarted = now;
@@ -1417,23 +1443,25 @@ void HandleStatusLED()
 
 String FormatSensorValues()
 {
-  String json = "\"temperature\":" + (SensorStatus ? String(Temperature, 1) : String("null"));
-  json += ",\"humidity\":" + (SensorStatus ? String(Humidity, 1) : String("null"));
-  json += ",\"pressure_hpa\":" + (SensorStatus ? String(PressureHpa, 2) : String("null"));
+  const SensorReadings &readings = LatestSensorReadings;
+  String json = "\"temperature\":" + (readings.valid ? String(readings.temperature, 1) : String("null"));
+  json += ",\"humidity\":" + (readings.valid ? String(readings.humidity, 1) : String("null"));
+  json += ",\"pressure_hpa\":" + (readings.valid ? String(readings.pressure, 2) : String("null"));
   // Sea-level pressure is a reference for altitude, not a replacement for measured pressure.
-  const float altitude = SensorStatus ? 44330.0f * (1.0f - powf(PressureHpa / config.sea_level_pressure, 0.1903f)) : NAN;
-  json += ",\"altitude_m\":" + (SensorStatus ? String(altitude, 1) : String("null"));
+  const float altitude = readings.valid ? 44330.0f * (1.0f - powf(readings.pressure / config.sea_level_pressure, 0.1903f)) : NAN;
+  json += ",\"altitude_m\":" + (readings.valid ? String(altitude, 1) : String("null"));
   return json;
 }
 
 String FormatSensorData()
 {
+  const SensorReadings &readings = LatestSensorReadings;
   String message;
-  if(SensorStatus)
+  if(readings.valid)
   {
     // Keep integer rounding in the localized message for Alice.
-    message = String(IsRussian() ? "Температура: " : "Temperature: ") + String(Temperature, 0);
-    message += String(IsRussian() ? ", Влажность: " : ", Humidity: ") + String(Humidity, 0);
+    message = String(IsRussian() ? "Температура: " : "Temperature: ") + String(readings.temperature, 0);
+    message += String(IsRussian() ? ", Влажность: " : ", Humidity: ") + String(readings.humidity, 0);
   }
   else message = IsRussian() ? "Датчик BME280 не отвечает!" : "BME280 is not responding!";
   return "{\"status\":\"ok\",\"message\":" + JsonString(message) + "," + FormatSensorValues() + "}";
@@ -1441,7 +1469,7 @@ String FormatSensorData()
 
 void SendSensorStatus()
 {
-  String json = "{\"sensor_ok\":" + String(SensorStatus ? "true" : "false");
+  String json = "{\"sensor_ok\":" + String(LatestSensorReadings.valid ? "true" : "false");
   json += ",\"language\":" + JsonString(config.language);
   json += "," + FormatSensorValues();
   json += ",\"ApMode\":" + String(ApMode ? "true" : "false") + "}";
@@ -1569,7 +1597,6 @@ void SetupWebServer()
     if(ApMode && WebServerInstance.method() == HTTP_GET) return SendStartPage();
     SendError(404, "Not found");
   });
-  WebServerInstance.begin();
 }
 
 void setup()
@@ -1581,9 +1608,7 @@ void setup()
   EepromReady = EEPROM.begin(EEPROM_SIZE);
   if(!EepromReady) Serial.println("EEPROM unavailable; settings cannot be saved");
   LoadConfig();
-  Wire.begin(BME_SDA_PIN, BME_SCL_PIN);
-  Wire.setTimeOut(50);
-  InitializeSensor();
+  SetupWebServer();
   WiFi.persistent(false);
   WiFi.mode(WIFI_STA);
   WiFi.setAutoReconnect(true);
@@ -1594,11 +1619,19 @@ void setup()
     LastReconnectAttempt = millis();
   }
   else StartAPMode();
-  SetupWebServer();
+  // The BME280 library can wait indefinitely for calibration.
+  SensorQueue = xQueueCreate(1, sizeof(SensorReadings));
+  if(!SensorQueue || xTaskCreate(SensorTask, "BME280", 4096, nullptr, 1, nullptr) != pdPASS)
+  {
+    if(SensorQueue) vQueueDelete(SensorQueue);
+    SensorQueue = nullptr;
+    Serial.println("Failed to start BME280 task");
+  }
 }
 
 void loop()
 {
+  if(SensorQueue) xQueueReceive(SensorQueue, &LatestSensorReadings, 0);
   if(RestartPending)
   {
     if(ApMode) DnsServerInstance.processNextRequest();
@@ -1610,7 +1643,6 @@ void loop()
   }
   HandleWiFi();
   if(ApMode) DnsServerInstance.processNextRequest();
-  HandleSensor();
   WebServerInstance.handleClient();
   HandleStatusLED();
   delay(5);
